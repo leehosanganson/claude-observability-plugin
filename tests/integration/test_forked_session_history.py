@@ -226,11 +226,9 @@ def test_fork_without_any_new_activity_exports_nothing(
     assert len(fake_langfuse.observations) == before
 
 
-def test_fork_turns_see_the_copied_history_in_their_generation_input(
+def test_fork_generation_inputs_exclude_the_copied_history(
     hook_module, fake_langfuse, isolated_hook_state, tmp_path
 ):
-    # The copied rows are never exported a second time, but the model did
-    # read them, so they must still appear in the input of the fork's turns.
     original = write_original_transcript(tmp_path)
     fork = fork_transcript(original, tmp_path)
     append_rows(fork, turn_rows(FORK_SESSION, 4))
@@ -240,12 +238,7 @@ def test_fork_turns_see_the_copied_history_in_their_generation_input(
         fake_langfuse, config_for(hook_module), FORK_SESSION, fork
     )
 
-    inputs = [generation.kwargs["input"] for generation in generations(fake_langfuse)]
-    assert len(inputs) == 2
-    # The fork's first turn opens with the copied question, not its own.
-    assert inputs[0][0] == {"role": "user", "content": "Question 1?"}
-    assert inputs[0][-1] == {"role": "user", "content": "Question 4?"}
-    assert len(inputs[0]) == 7
-    # The next turn adds its predecessor, so the history keeps accumulating.
-    assert inputs[1][-1] == {"role": "user", "content": "Question 5?"}
-    assert len(inputs[1]) == 9
+    assert [generation.kwargs["input"] for generation in generations(fake_langfuse)] == [
+        {"role": "user", "content": "Question 4?"},
+        {"role": "user", "content": "Question 5?"},
+    ]

@@ -2230,13 +2230,8 @@ def build_generation_output(assistant_text: str, tool_uses: List[Dict[str, Any]]
     return output
 
 
-# ---- Generation input history ----
-def build_user_history_content(user_row: Dict[str, Any]) -> Any:
-    """The user message for the history: text, plus the images of that turn.
-
-    Each image stays at the position where it entered the conversation, so
-    the history shows it the way the model received it.
-    """
+def build_user_message_content(user_row: Dict[str, Any]) -> Any:
+    """The user message of a turn: text, plus the images of that turn."""
     user_content = get_content_from_row(user_row)
     user_text, _ = truncate_text(extract_text_from_content(user_content))
     user_media = [
@@ -2244,76 +2239,6 @@ def build_user_history_content(user_row: Dict[str, Any]) -> Any:
         if media is not None
     ]
     return [user_text, *user_media] if user_media else user_text
-
-
-def build_turn_history_messages(turn: Turn) -> List[Dict[str, Any]]:
-    """The ChatML view of one turn, in the shape of the live generation payloads.
-
-    Order: user message, then for each assistant step the generation output
-    and one tool message with the step results. An async result appears at
-    its launch step with the final output, not at its arrival time.
-    """
-    messages: List[Dict[str, Any]] = [
-        {"role": "user", "content": build_user_history_content(turn.user_msg)}
-    ]
-    for assistant_message in turn.assistant_msgs:
-        assistant_text, _ = truncate_text(
-            extract_text_from_content(get_content_from_row(assistant_message))
-        )
-        tool_uses = get_tool_use_blocks(get_content_from_row(assistant_message))
-        messages.append(build_generation_output(assistant_text, tool_uses))
-        tool_results: List[Dict[str, Any]] = []
-        for tool_use in tool_uses:
-            entry = turn.tool_results_by_id.get(str(tool_use.get("id") or ""))
-            if entry is None:
-                continue
-            result = get_tool_result_for_observation(entry)
-            output = result.final_output if result.final_output is not None else result.output
-            tool_results.append({
-                "tool_use_id": tool_use.get("id"),
-                "tool_name": tool_use.get("name"),
-                "output": output,
-            })
-        if tool_results:
-            messages.append({"role": "tool", "tool_results": tool_results})
-    return messages
-
-
-@dataclass
-class SessionHistory:
-    """Flat ChatML view of the whole transcript, with one index per turn."""
-    messages: List[Dict[str, Any]] = field(default_factory=list)
-    start_index_by_user_row_uuid: Dict[str, int] = field(default_factory=dict)
-
-    def prefix_for_turn(self, user_row_uuid: Any) -> Optional[List[Dict[str, Any]]]:
-        """All messages before the given turn, or None when the turn is unknown."""
-        if not isinstance(user_row_uuid, str) or not user_row_uuid:
-            return None
-        start_index = self.start_index_by_user_row_uuid.get(user_row_uuid)
-        if start_index is None:
-            return None
-        return self.messages[:start_index]
-
-
-def build_session_history(
-    transcript_path: Path,
-    task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
-) -> Optional[SessionHistory]:
-    """Rebuild the conversation of the whole transcript file as ChatML.
-
-    Reads from byte 0 on purpose: the emission offset only tracks what was
-    exported, while a generation input needs every earlier message.
-    """
-    rows = read_subagent_jsonl(transcript_path)
-    if not rows:
-        return None
-    history = SessionHistory()
-    for turn in build_turns(rows, task_id_to_tool_use_id):
-        user_row_uuid = turn.user_msg.get("uuid")
-        if isinstance(user_row_uuid, str) and user_row_uuid:
-            history.start_index_by_user_row_uuid.setdefault(user_row_uuid, len(history.messages))
-        history.messages.extend(build_turn_history_messages(turn))
-    return history
 
 
 # ---- Tool observations ----
@@ -2794,30 +2719,16 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
                            generation_name: str = "LLM Call",
                            subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
                            cursor: Optional[EmissionCursor] = None,
-                           workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-                           history_prefix: Optional[List[Dict[str, Any]]] = None) -> Optional[datetime]:
+                           workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None) -> Optional[datetime]:
     """Emit a turn's generations and tool observations under an existing span.
 
     The full turn is always walked so cross-observation context (generation
     inputs from previous tool results, timestamps) stays correct; the cursor
     only gates which spans are actually created. Without a cursor everything
     is emitted (one-shot behavior).
-
-    With history_prefix set, each generation input is the conversation up to
-    that point: the prefix, this turn's user message, and the earlier steps
-    of this turn. Callers pass None when the history is not available,
-    and the inputs then keep the delta form.
     """
     cursor = cursor if cursor is not None else fresh_cursor()
     user_text, _ = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
-    history_messages: Optional[List[Dict[str, Any]]] = None
-    if history_prefix is not None:
-        history_messages = list(history_prefix)
-        # Same shape as in build_turn_history_messages, so this turn sees its
-        # own images the way later turns see them in the history.
-        history_messages.append(
-            {"role": "user", "content": build_user_history_content(turn.user_msg)}
-        )
     previous_timestamp = start_timestamp
     previous_tool_results: List[Dict[str, Any]] = []
     pending_async_tool_results: List[Dict[str, Any]] = []
@@ -2858,11 +2769,6 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
             )
             previous_timestamp = _get_latest_timestamp(previous_timestamp, ready_async_result_timestamp)
 
-        if history_messages is not None and ready_async_tool_results:
-            history_messages.append({
-                "role": "tool",
-                "tool_results": [result["tool_result"] for result in ready_async_tool_results],
-            })
         generation_kwargs, tool_uses = build_generation_kwargs(
             assistant_index,
             assistant_message,
@@ -2870,9 +2776,6 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
             previous_tool_results,
             ready_async_tool_results,
         )
-        if history_messages is not None:
-            generation_kwargs["input"] = list(history_messages)
-            generation_kwargs["metadata"]["history"] = {"messages": len(history_messages)}
         generation_start_timestamp = previous_timestamp or assistant_timestamp
         # A generation is only complete when its emitted form cannot change
         # anymore and its tool spans can ship with it: (a) every tool_use of
@@ -2943,14 +2846,6 @@ def emit_turn_observations(langfuse: Langfuse, parent_otel_span: Any, turn: Turn
                 not isinstance(entry, dict) or entry.get("final_content") is None
             ):
                 unresolved_async_launch_seen = True
-
-        if history_messages is not None:
-            history_messages.append(generation_kwargs["output"])
-            if emitted_tools.tool_results:
-                history_messages.append({
-                    "role": "tool",
-                    "tool_results": emitted_tools.tool_results,
-                })
 
         previous_tool_results = emitted_tools.tool_results
         if emitted_tools.result_timestamps:
@@ -3077,9 +2972,6 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
 
     latest_end_timestamp = subagent_start_timestamp
     previous_start_timestamp = subagent_start_timestamp
-    # The agent transcript is complete on disk, so history accumulates
-    # across its turns the same way as in the main conversation.
-    subagent_history: List[Dict[str, Any]] = []
     for turn in turns:
         latest_turn_timestamp = emit_turn_observations(
             langfuse,
@@ -3089,9 +2981,7 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
             generation_name=generation_name,
             # Agents launched by this agent are listed in the same map.
             subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-            history_prefix=list(subagent_history),
         )
-        subagent_history.extend(build_turn_history_messages(turn))
         latest_end_timestamp = _get_latest_timestamp(latest_end_timestamp, latest_turn_timestamp)
         if latest_turn_timestamp is not None:
             previous_start_timestamp = latest_turn_timestamp
@@ -3106,26 +2996,26 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
     return latest_end_timestamp
 
 def read_subagent_jsonl(path: Path) -> Optional[List[Dict[str, Any]]]:
+    rows: List[Dict[str, Any]] = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        # Stream the file: agent transcripts can exceed 100 MB.
+        with path.open(encoding="utf-8") as lines:
+            for line_number, line in enumerate(lines, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception as e:
+                    info(f"transcript line skipped ({path}:{line_number}): {type(e).__name__}: {e}")
+                    continue
+                if not isinstance(row, dict):
+                    info(f"transcript line skipped ({path}:{line_number}): expected JSON object")
+                    continue
+                rows.append(row)
     except Exception as e:
         info(f"transcript read failed ({path}): {type(e).__name__}: {e}")
         return None
-
-    rows: List[Dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except Exception as e:
-            info(f"transcript line skipped ({path}:{line_number}): {type(e).__name__}: {e}")
-            continue
-        if not isinstance(row, dict):
-            info(f"transcript line skipped ({path}:{line_number}): expected JSON object")
-            continue
-        rows.append(row)
     return rows
 
 def get_turn_status(turn: Turn) -> Optional[Tuple[str, str]]:
@@ -3261,8 +3151,8 @@ def open_turn_root_span(langfuse: Langfuse, session_id: str, turn_num: int, turn
     """
     _, user_text_meta = truncate_text(extract_text_from_content(get_content_from_row(turn.user_msg)))
     # The root keeps this turn's question only, so the trace list stays
-    # scannable; the conversation history lives on the LLM call inputs.
-    root_input = {"role": "user", "content": build_user_history_content(turn.user_msg)}
+    # scannable; each LLM call input carries only its new messages.
+    root_input = {"role": "user", "content": build_user_message_content(turn.user_msg)}
     trace_metadata = build_trace_metadata(session_id, turn_num, turn, transcript_path, user_text_meta)
     if parent_context is not None:
         parent_trace_id, parent_span_id = parent_context
@@ -3325,8 +3215,7 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
               close: bool = True,
               trace_seed: Optional[str] = None,
               parent_context: Optional[Tuple[str, str]] = None,
-              workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-              history_prefix: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+              workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None) -> Dict[str, Any]:
     """Emit a turn, resuming from prior firings' progress.
 
     With no progress and close=True this is the classic one-shot emission.
@@ -3385,7 +3274,6 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
             subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             cursor=cursor,
             workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-            history_prefix=history_prefix,
         )
         if trace_span is not None:
             # The root exports exactly once: end time and output are the
@@ -3419,7 +3307,6 @@ def emit_and_close_ready_turns(
     trace_seed: Optional[str] = None,
     parent_context: Optional[Tuple[str, str]] = None,
     workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-    session_history: Optional[SessionHistory] = None,
 ) -> int:
     emitted = 0
     # Turns without a user-row uuid bypass assign_turn_numbers; seed their
@@ -3451,11 +3338,6 @@ def emit_and_close_ready_turns(
                 trace_seed=trace_seed,
                 parent_context=parent_context,
                 workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-                history_prefix=(
-                    session_history.prefix_for_turn(turn.user_msg.get("uuid"))
-                    if session_history is not None
-                    else None
-                ),
             )
         except Exception as e:
             # Log at INFO so SDK incompatibilities (and other emit failures)
@@ -3476,7 +3358,6 @@ def emit_ready_observations_of_open_turn(
     trace_seed: Optional[str] = None,
     parent_context: Optional[Tuple[str, str]] = None,
     workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-    session_history: Optional[SessionHistory] = None,
 ) -> None:
     """Emit the held open turn once its async activity is provably resolved.
 
@@ -3521,11 +3402,6 @@ def emit_ready_observations_of_open_turn(
             trace_seed=trace_seed,
             parent_context=parent_context,
             workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-            history_prefix=(
-                session_history.prefix_for_turn(user_row_uuid)
-                if session_history is not None
-                else None
-            ),
         )
         session_state.turn_progress[user_row_uuid] = progress
     except Exception as e:
@@ -3560,14 +3436,6 @@ def emit_new_turns_from_transcript(
             session_id=session_id,
         )
 
-        # One full-file pass per firing serves every turn emitted below.
-        session_history = None
-        if turns or session_state.open_turn:
-            session_history = build_session_history(
-                transcript_path,
-                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
-            )
-
         emitted = 0
         if turns:
             turns_to_emit = get_turns_to_emit(
@@ -3586,7 +3454,6 @@ def emit_new_turns_from_transcript(
                 trace_seed=config.trace_seed,
                 parent_context=config.parent_context,
                 workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-                session_history=session_history,
             )
 
         session_state.turn_count += emitted
@@ -3605,7 +3472,6 @@ def emit_new_turns_from_transcript(
             trace_seed=config.trace_seed,
             parent_context=config.parent_context,
             workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-            session_history=session_history,
         )
 
         # Known limitation (accepted, like the crash-between-emit-and-save
